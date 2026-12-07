@@ -1,5 +1,5 @@
 name: 'LebitSH Fast Checkout'
-description: 'Drop-in replacement for actions/checkout and useblacksmith/checkout on LebitSH runners with colocated mirror support and safe fallback'
+description: 'Drop-in replacement for actions/checkout and useblacksmith/checkout on LebitSH runners with colocated bare git mirror acceleration and safe fallback'
 inputs:
   repository:
     description: 'Repository name with owner (defaults to current repository)'
@@ -76,14 +76,137 @@ inputs:
 outputs:
   ref:
     description: 'The branch, tag or SHA that was checked out'
-    value: ${{ steps.checkout.outputs.ref }}
+    value: ${{ steps.mirror-checkout.outputs.used_mirror == 'true' && steps.mirror-checkout.outputs.ref || steps.checkout.outputs.ref }}
   commit:
     description: 'The commit SHA that was checked out'
-    value: ${{ steps.checkout.outputs.commit }}
+    value: ${{ steps.mirror-checkout.outputs.used_mirror == 'true' && steps.mirror-checkout.outputs.commit || steps.checkout.outputs.commit }}
 runs:
   using: 'composite'
   steps:
+    - id: mirror-checkout
+      name: Fast checkout via local LebitSH bare git mirror (when available)
+      shell: bash
+      env:
+        INPUT_REPO: ${{ inputs.repository || github.repository }}
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_TOKEN: ${{ inputs.token || github.token }}
+        INPUT_SSH_KEY: ${{ inputs.ssh-key }}
+        INPUT_PERSIST_CREDS: ${{ inputs.persist-credentials }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_CLEAN: ${{ inputs.clean }}
+        INPUT_FILTER: ${{ inputs.filter }}
+        INPUT_SPARSE: ${{ inputs.sparse-checkout }}
+        INPUT_FETCH_DEPTH: ${{ inputs.fetch-depth }}
+        INPUT_FETCH_TAGS: ${{ inputs.fetch-tags }}
+        INPUT_LFS: ${{ inputs.lfs }}
+        INPUT_SUBMODULES: ${{ inputs.submodules }}
+        INPUT_SAFE_DIR: ${{ inputs.set-safe-directory }}
+      run: |
+        set -euo pipefail
+
+        fallback() {
+          echo "used_mirror=false" >> "${GITHUB_OUTPUT}"
+          exit 0
+        }
+
+        # Delegate advanced modes directly to actions/checkout@v4.
+        if [[ -n "${INPUT_SSH_KEY}" || -n "${INPUT_SPARSE}" || -n "${INPUT_FILTER}" \
+              || "${INPUT_LFS}" != "false" || "${INPUT_SUBMODULES}" != "false" ]]; then
+          fallback
+        fi
+
+        REPO="${INPUT_REPO}"
+        if [[ ! "${REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          fallback
+        fi
+
+        MIRROR_BASE="${LEBIT_GIT_MIRROR_DIR:-/lebit-git-mirrors}"
+        MIRROR_PATH="${MIRROR_BASE%/}/${REPO}.git"
+        if [[ ! -d "${MIRROR_PATH}/objects" || ! -f "${MIRROR_PATH}/HEAD" ]]; then
+          fallback
+        fi
+
+        WORKSPACE="${GITHUB_WORKSPACE:-$(pwd)}"
+        TARGET_DIR="${WORKSPACE}"
+        if [[ -n "${INPUT_PATH}" ]]; then
+          TARGET_DIR="${WORKSPACE}/${INPUT_PATH}"
+        fi
+
+        # Refuse to clobber non-empty dir if clean=false
+        if [[ "${INPUT_CLEAN}" == "false" && -d "${TARGET_DIR}" && -n "$(ls -A "${TARGET_DIR}" 2>/dev/null || true)" ]]; then
+          fallback
+        fi
+
+        SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+        REMOTE_URL="${SERVER_URL%/}/${REPO}.git"
+        TARGET_REF="${INPUT_REF:-${GITHUB_SHA:-${GITHUB_REF:-HEAD}}}"
+
+        AUTH_ARGS=()
+        AUTH_HEADER=""
+        if [[ -n "${INPUT_TOKEN}" ]]; then
+          AUTH_B64="$(printf 'x-access-token:%s' "${INPUT_TOKEN}" | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "${INPUT_TOKEN}" | base64 | tr -d '\n')"
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          AUTH_ARGS=(-c "http.${SERVER_URL%/}/.extraheader=${AUTH_HEADER}")
+        fi
+
+        do_mirror_checkout() {
+          # Prepare clean target directory
+          if [[ -d "${TARGET_DIR}" ]]; then
+            find "${TARGET_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          else
+            mkdir -p "${TARGET_DIR}"
+          fi
+
+          # Sub-second 0-RTT path when the exact target commit SHA is already present in the local bare mirror
+          if [[ -z "${INPUT_REF}" && "${GITHUB_SHA:-}" =~ ^[0-9a-fA-F]{40}$ && "${INPUT_FETCH_TAGS}" != "true" ]] \
+             && git --git-dir="${MIRROR_PATH}" cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            git clone --quiet --no-checkout --reference-if-able "${MIRROR_PATH}" --dissociate "${MIRROR_PATH}" "${TARGET_DIR}"
+            git -C "${TARGET_DIR}" remote set-url origin "${REMOTE_URL}"
+            git -C "${TARGET_DIR}" checkout --quiet --force "${GITHUB_SHA}"
+          else
+            # Fast delta clone: reuse all objects from local bare mirror and transfer only new commits
+            local depth_args=()
+            if [[ "${INPUT_FETCH_DEPTH}" =~ ^[1-9][0-9]*$ ]]; then
+              depth_args=(--depth "${INPUT_FETCH_DEPTH}")
+            fi
+            local tag_args=(--no-tags)
+            if [[ "${INPUT_FETCH_TAGS}" == "true" ]]; then
+              tag_args=(--tags)
+            fi
+            git "${AUTH_ARGS[@]}" clone --quiet --no-checkout --reference-if-able "${MIRROR_PATH}" --dissociate "${REMOTE_URL}" "${TARGET_DIR}"
+            if ! git -C "${TARGET_DIR}" cat-file -e "${TARGET_REF}^{commit}" 2>/dev/null || [[ "${INPUT_FETCH_TAGS}" == "true" ]]; then
+              git -C "${TARGET_DIR}" "${AUTH_ARGS[@]}" fetch --quiet --prune "${tag_args[@]}" "${depth_args[@]}" origin "${TARGET_REF}"
+              git -C "${TARGET_DIR}" checkout --quiet --force FETCH_HEAD
+            else
+              git -C "${TARGET_DIR}" checkout --quiet --force "${TARGET_REF}"
+            fi
+          fi
+
+          if [[ "${INPUT_SAFE_DIR}" != "false" ]]; then
+            git config --global --add safe.directory "${TARGET_DIR}"
+          fi
+          if [[ "${INPUT_PERSIST_CREDS}" != "false" && -n "${AUTH_HEADER}" ]]; then
+            git -C "${TARGET_DIR}" config --local "http.${SERVER_URL%/}/.extraheader" "${AUTH_HEADER}"
+          fi
+        }
+
+        if do_mirror_checkout; then
+          COMMIT_SHA="$(git -C "${TARGET_DIR}" rev-parse HEAD)"
+          echo "Fast-checked out ${REPO}@${COMMIT_SHA} using local bare mirror ${MIRROR_PATH}"
+          {
+            echo "used_mirror=true"
+            echo "ref=${TARGET_REF}"
+            echo "commit=${COMMIT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+        else
+          echo "::notice::Local bare mirror checkout failed for ${REPO}; falling back cleanly to actions/checkout@v4."
+          if [[ -d "${TARGET_DIR}" ]]; then
+            find "${TARGET_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+          fi
+          fallback
+        fi
     - id: checkout
+      if: steps.mirror-checkout.outputs.used_mirror != 'true'
       name: Checkout repository via LebitSH
       uses: actions/checkout@v4
       with:
